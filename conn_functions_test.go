@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -613,26 +614,28 @@ func TestConnWriteDataRespectsFlowControl(t *testing.T) {
 }
 
 func TestConnWriteDataTimesOutWhenWindowStalled(t *testing.T) {
-	conn := &Conn{
-		bw: bufio.NewWriter(io.Discard),
-	}
-	atomic.StoreInt32(&conn.serverWindow, 0)
+	synctest.Test(t, func(t *testing.T) {
+		conn := &Conn{
+			bw: bufio.NewWriter(io.Discard),
+		}
+		atomic.StoreInt32(&conn.serverWindow, 0)
 
-	ctx := &Ctx{
-		Err: make(chan error, 1),
-	}
-	ctx.sendWindow.Store(0)
+		ctx := &Ctx{
+			Err: make(chan error, 1),
+		}
+		ctx.sendWindow.Store(0)
 
-	fh := AcquireFrameHeader()
-	defer ReleaseFrameHeader(fh)
-	fh.SetStream(1)
+		fh := AcquireFrameHeader()
+		defer ReleaseFrameHeader(fh)
+		fh.SetStream(1)
 
-	start := time.Now()
-	err := conn.writeData(fh, ctx, []byte("abc"))
-	elapsed := time.Since(start)
+		start := time.Now()
+		err := conn.writeData(fh, ctx, []byte("abc"))
+		elapsed := time.Since(start)
 
-	require.ErrorIs(t, err, FlowControlError)
-	require.GreaterOrEqual(t, elapsed, windowWaitTimeout)
+		require.ErrorIs(t, err, FlowControlError)
+		require.GreaterOrEqual(t, elapsed, windowWaitTimeout)
+	})
 }
 
 func TestConnWriteDataUnblocksOnClose(t *testing.T) {

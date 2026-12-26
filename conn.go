@@ -40,8 +40,9 @@ func parseUintBytes(b []byte) (int, error) {
 }
 
 // windowWaitTimeout is the maximum duration to wait for flow control window credit
-// before giving up and returning a flow control–related error.
-const windowWaitTimeout = 200 * time.Millisecond
+// before giving up and returning a flow control–related error. Credit takes at least
+// a round trip, plus the time the server needs to read the data it already has.
+const windowWaitTimeout = 10 * time.Second
 
 // ConnOpts defines the connection options.
 type ConnOpts struct {
@@ -58,8 +59,9 @@ type ConnOpts struct {
 	PingInterval time.Duration
 
 	// WindowWaitTimeout is the maximum time to wait for flow-control window
-	// credit before returning a FlowControlError to the caller.
-	// A value of 0 uses the default of 200 ms.
+	// credit before returning a FlowControlError to the caller and closing the
+	// connection. Other requests on the connection are not sent during the wait.
+	// A value of 0 uses the default of 10 seconds.
 	WindowWaitTimeout time.Duration
 
 	// WindowSize sets the connection-level flow control window size.
@@ -127,7 +129,7 @@ type Conn struct {
 	enc *HPACK
 	dec *HPACK
 
-	windowCond *sync.Cond
+	windowCh chan struct{} // see windowAvailable
 
 	in  chan *Ctx
 	out chan *FrameHeader
@@ -151,10 +153,8 @@ type Conn struct {
 	windowWaitTimeout time.Duration
 	serverSMu         sync.RWMutex
 
-	lastErrMu      sync.RWMutex
-	windowCondOnce sync.Once
-
-	windowMu sync.Mutex
+	lastErrMu    sync.RWMutex
+	windowChOnce sync.Once
 
 	nextID uint32
 
@@ -202,7 +202,6 @@ func NewConn(c net.Conn, opts ConnOpts) *Conn {
 		onRTT:             opts.OnRTT,
 		windowWaitTimeout: wwt,
 	}
-	nc.windowCond = sync.NewCond(&nc.windowMu)
 
 	nc.current.SetMaxWindowSize(uint32(winSize))
 	nc.current.SetPush(opts.EnableServerPush)
@@ -426,22 +425,22 @@ func (c *Conn) updateServerSettings(st *Settings) {
 	}
 }
 
-func (c *Conn) windowCondition() *sync.Cond {
-	c.windowCondOnce.Do(func() {
-		if c.windowCond == nil {
-			c.windowCond = sync.NewCond(&c.windowMu)
-		}
+// windowAvailable returns the channel that wakes up waitWindow. Only writeLoop
+// waits on it, so one pending wake-up is enough.
+func (c *Conn) windowAvailable() chan struct{} {
+	c.windowChOnce.Do(func() {
+		c.windowCh = make(chan struct{}, 1)
 	})
 
-	return c.windowCond
+	return c.windowCh
 }
 
+// notifyWindowAvailable makes waitWindow check again whether to go on.
 func (c *Conn) notifyWindowAvailable() {
-	cond := c.windowCondition()
-
-	c.windowMu.Lock()
-	cond.Broadcast()
-	c.windowMu.Unlock()
+	select {
+	case c.windowAvailable() <- struct{}{}:
+	default:
+	}
 }
 
 // CanOpenStream returns whether the client will be able to open a new stream or not.
@@ -844,6 +843,9 @@ func (c *Conn) finish(r *Ctx, stream uint32, err error) {
 	r.resolve(err)
 
 	c.reqQueued.Delete(stream)
+
+	// the request may still be waiting to send its body
+	c.notifyWindowAvailable()
 }
 
 func (c *Conn) readLoop() {
@@ -891,13 +893,18 @@ func (c *Conn) readLoop() {
 }
 
 func (c *Conn) writeRequest(ctx *Ctx) error {
+	if resolved, _ := ctx.result(); resolved {
+		return nil // it timed out in the queue
+	}
+
 	if !c.CanOpenStream() {
 		return ErrNotAvailableStreams
 	}
 
 	req := ctx.Request
 
-	hasBody := len(req.Body()) != 0
+	body := req.Body()
+	hasBody := len(body) != 0
 
 	enc := c.enc
 
@@ -960,7 +967,10 @@ func (c *Conn) writeRequest(ctx *Ctx) error {
 		// release headers bc it's going to get replaced by the data frame
 		ReleaseFrame(h)
 
-		err = c.writeData(fr, ctx, req.Body())
+		err = c.writeData(fr, ctx, body)
+		if errors.Is(err, errUploadStopped) {
+			err = c.endUpload(fr, ctx)
+		}
 	}
 
 	if err == nil {
@@ -981,80 +991,123 @@ func (c *Conn) writeRequest(ctx *Ctx) error {
 	return err
 }
 
-func (c *Conn) writeData(fh *FrameHeader, ctx *Ctx, body []byte) (err error) {
-	maxFrame := int(defaultDataFrameSize)
+// endUpload ends a stream whose body was not sent completely.
+//
+// If the server reset the stream, or the client canceled it, there is nothing
+// left to do. If the server responded early, it still waits for the body.
+func (c *Conn) endUpload(fr *FrameHeader, ctx *Ctx) error {
+	if resolved, err := ctx.result(); !resolved || err != nil {
+		return nil
+	}
 
-	cond := c.windowCondition()
+	ReleaseFrame(fr.Body())
+
+	rst := AcquireFrame(FrameResetStream).(*RstStream)
+	rst.SetCode(StreamCanceled)
+	fr.SetBody(rst)
+
+	_, err := fr.WriteTo(c.bw)
+
+	return err
+}
+
+// errUploadStopped means that the rest of the request body must not be sent.
+var errUploadStopped = errors.New("upload stopped")
+
+// writeData sends the request body as the flow-control windows allow. It returns
+// errUploadStopped if the request ends before all of the body is sent.
+func (c *Conn) writeData(fh *FrameHeader, ctx *Ctx, body []byte) error {
 	data := AcquireFrame(FrameData).(*Data)
 	fh.SetBody(data)
 
-	wwt := c.windowWaitTimeout
-	if wwt <= 0 {
-		wwt = windowWaitTimeout
-	}
-
-	// Reuse a single AfterFunc timer across iterations to avoid per-wait allocations.
-	// The timer calls notifyWindowAvailable which broadcasts on the cond variable
-	// to wake up the waiting goroutine.
-	waitTimer := time.AfterFunc(time.Hour, c.notifyWindowAvailable)
-	waitTimer.Stop()
-	defer waitTimer.Stop()
-
-	for i := 0; err == nil && i < len(body); {
-		remaining := len(body) - i
-
-		c.windowMu.Lock()
-		for {
-			if c.closed.Load() == 1 {
-				c.windowMu.Unlock()
-				return net.ErrClosed
-			}
-
-			connWin := atomic.LoadInt32(&c.serverWindow)
-			streamWin := ctx.sendWindow.Load()
-			if connWin > 0 && streamWin > 0 {
-				break
-			}
-
-			waitTimer.Reset(wwt)
-			cond.Wait()
-			if !waitTimer.Stop() {
-				connWin = atomic.LoadInt32(&c.serverWindow)
-				streamWin = ctx.sendWindow.Load()
-
-				if c.closed.Load() == 1 {
-					c.windowMu.Unlock()
-					return net.ErrClosed
-				}
-
-				if connWin <= 0 || streamWin <= 0 {
-					c.windowMu.Unlock()
-					return FlowControlError
-				}
-			}
+	for len(body) > 0 {
+		credit, err := c.waitWindow(ctx)
+		if err != nil {
+			return err
 		}
 
-		connWin := atomic.LoadInt32(&c.serverWindow)
-		streamWin := ctx.sendWindow.Load()
+		n := min(len(body), int(defaultDataFrameSize), credit)
 
-		// Calculate chunk size respecting both windows and max frame size
-		toSend := min(min(min(remaining, maxFrame), int(connWin)), int(streamWin))
+		ctx.resolveMu.Lock()
+		stopped := ctx.resolved
+		if !stopped {
+			data.SetData(body[:n])
+		}
+		ctx.resolveMu.Unlock()
 
-		// Deduct from both windows
-		atomic.AddInt32(&c.serverWindow, -int32(toSend))
-		ctx.sendWindow.Add(-int32(toSend))
-		c.windowMu.Unlock()
+		if stopped {
+			return errUploadStopped
+		}
 
-		data.SetEndStream(i+toSend == len(body))
+		atomic.AddInt32(&c.serverWindow, -int32(n))
+		ctx.sendWindow.Add(-int32(n))
+
+		body = body[n:]
+		data.SetEndStream(len(body) == 0)
 		data.SetPadding(false)
-		data.SetData(body[i : i+toSend])
 
-		_, err = fh.WriteTo(c.bw)
-
-		i += toSend
+		if _, err := fh.WriteTo(c.bw); err != nil {
+			return err
+		}
 	}
 
-	return err
+	return nil
+}
+
+// waitWindow waits until the request may send data, and returns how much.
+//
+// It runs in writeLoop, so it keeps sending the control frames in c.out. The
+// server may need them before it grants credit, and readLoop blocks when c.out
+// is full.
+func (c *Conn) waitWindow(ctx *Ctx) (int, error) {
+	var timeout <-chan time.Time
+
+	for {
+		if c.closed.Load() == 1 {
+			return 0, net.ErrClosed
+		}
+
+		if resolved, _ := ctx.result(); resolved {
+			return 0, errUploadStopped
+		}
+
+		if n := min(atomic.LoadInt32(&c.serverWindow), ctx.sendWindow.Load()); n > 0 {
+			return int(n), nil
+		}
+
+		if timeout == nil {
+			// The server grants credit for the data it gets, so don't hold any back.
+			if err := c.bw.Flush(); err != nil {
+				return 0, err
+			}
+
+			wwt := c.windowWaitTimeout
+			if wwt <= 0 {
+				wwt = windowWaitTimeout
+			}
+
+			timer := time.NewTimer(wwt)
+			defer timer.Stop()
+			timeout = timer.C
+		}
+
+		select {
+		case <-c.windowAvailable():
+		case fr := <-c.out:
+			canceled := fr.Type() == FrameResetStream && fr.Stream() == ctx.streamID.Load()
+
+			if err := c.writeFrame(fr); err != nil {
+				return 0, err
+			}
+			ReleaseFrameHeader(fr)
+
+			if canceled {
+				return 0, errUploadStopped
+			}
+		case <-timeout:
+			return 0, FlowControlError
+		}
+	}
 }
 
 func (c *Conn) readNext() (fr *FrameHeader, err error) {

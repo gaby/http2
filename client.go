@@ -105,6 +105,12 @@ type Ctx struct {
 	onResolve   func(error)
 	resolveOnce sync.Once
 
+	// Once resolved, the request belongs to the caller again: it must not be read
+	// without holding resolveMu and checking resolved.
+	resolveMu  sync.Mutex
+	resolved   bool
+	resolveErr error
+
 	streamID   atomic.Uint32
 	sendWindow atomic.Int32 // tracked send window for this stream
 }
@@ -112,6 +118,11 @@ type Ctx struct {
 // resolve will resolve the context, meaning that provided an error,
 func (ctx *Ctx) resolve(err error) {
 	ctx.resolveOnce.Do(func() {
+		ctx.resolveMu.Lock()
+		ctx.resolved = true
+		ctx.resolveErr = err
+		ctx.resolveMu.Unlock()
+
 		if ctx.onResolve != nil {
 			ctx.onResolve(err)
 		}
@@ -121,6 +132,14 @@ func (ctx *Ctx) resolve(err error) {
 		default:
 		}
 	})
+}
+
+// result returns whether the context is resolved, and with which error.
+func (ctx *Ctx) result() (resolved bool, err error) {
+	ctx.resolveMu.Lock()
+	defer ctx.resolveMu.Unlock()
+
+	return ctx.resolved, ctx.resolveErr
 }
 
 type Client struct {

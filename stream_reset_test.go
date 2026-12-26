@@ -109,6 +109,17 @@ func (p *framePeer) reset(stream uint32, code ErrorCode) {
 	p.write(stream, rst)
 }
 
+// respond sends a complete response without a body.
+func (p *framePeer) respond(stream uint32) {
+	p.t.Helper()
+
+	h := AcquireFrame(FrameHeaders).(*Headers)
+	h.SetEndHeaders(true)
+	h.SetEndStream(true)
+	h.AppendRawHeaders([]byte{0x88}) // :status: 200
+	p.write(stream, h)
+}
+
 // next returns the next frame that is not about connection setup or flow
 // control. It must belong to the given stream.
 func (p *framePeer) next(stream uint32) *FrameHeader {
@@ -190,11 +201,7 @@ func requireConnUsable(t *testing.T, c *Conn, server *framePeer) {
 	done := goDo(c, &fasthttp.Request{})
 	require.Equal(t, FrameHeaders, server.next(3).Type())
 
-	h := AcquireFrame(FrameHeaders).(*Headers)
-	h.SetEndHeaders(true)
-	h.SetEndStream(true)
-	h.AppendRawHeaders([]byte{0x88}) // :status: 200
-	server.write(3, h)
+	server.respond(3)
 
 	require.NoError(t, waitDo(t, done))
 }
