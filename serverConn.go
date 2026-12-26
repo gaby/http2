@@ -149,6 +149,9 @@ const defaultEnqueueTimeout = 30 * time.Second
 // is short, because Shutdown handles one connection after the other.
 const shutdownEnqueueTimeout = 2 * time.Second
 
+// errHeadersDropped is the headerErr of a stream that is not served.
+var errHeadersDropped = NewResetStreamError(RefusedStreamError, "headers dropped")
+
 // goawayFlushDelay is a brief pause given to the write loop to flush a GOAWAY
 // frame to the peer before the connection is torn down. The value must be large
 // enough for the writeLoop goroutine to be scheduled, flush the frame, AND for
@@ -840,6 +843,40 @@ func (sc *serverConn) handleStreams() {
 		}
 	}
 
+	// dropped is the stream whose headers are being dropped, until they end.
+	var dropped *Stream
+
+	// dropHeaders decodes the headers in a frame that is not handled otherwise, to
+	// keep the header table in sync. It returns false if the connection has to end,
+	// because that is not possible.
+	dropHeaders := func(fr *FrameHeader) bool {
+		switch fr.Type() {
+		case FrameHeaders:
+			dropped = NewStream(fr.Stream(), 0, 0)
+			dropped.headerErr = errHeadersDropped
+		case FrameContinuation:
+			if dropped == nil || dropped.ID() != fr.Stream() {
+				sc.writeGoAway(fr.Stream(), StreamClosedError, "CONTINUATION of unknown headers")
+				sc.signalConnError()
+				return false
+			}
+		default:
+			return true
+		}
+
+		if err := sc.handleHeaderFrame(dropped, fr); isConnectionError(err) {
+			sc.writeError(dropped, err)
+			sc.signalConnError()
+			return false
+		}
+
+		if fr.Flags().Has(FlagEndHeaders) {
+			dropped = nil
+		}
+
+		return true
+	}
+
 loop:
 	for {
 		select {
@@ -948,11 +985,15 @@ loop:
 				if _, ok := closedStrms[fr.Stream()]; ok {
 					// The client may not know yet that the stream is closed when it
 					// sends a WINDOW_UPDATE (RFC 7540, section 5.1).
-					if fr.Type() != FramePriority && fr.Type() != FrameWindowUpdate {
+					ok := dropHeaders(fr)
+					if fr.Type() != FramePriority && fr.Type() != FrameWindowUpdate && fr.Type() != FrameContinuation {
 						sc.writeGoAway(fr.Stream(), StreamClosedError, "frame on closed stream")
 					}
 
 					ReleaseFrameHeader(fr)
+					if !ok {
+						break loop
+					}
 					continue
 				}
 
@@ -973,13 +1014,21 @@ loop:
 					sc.writeReset(fr.Stream(), RefusedStreamError)
 					markClosedStream(fr.Stream(), fr.Type())
 
+					ok := dropHeaders(fr)
 					ReleaseFrameHeader(fr)
+					if !ok {
+						break loop
+					}
 					continue
 				}
 
 				if fr.Stream() < sc.lastID {
 					sc.writeGoAway(fr.Stream(), ProtocolError, "stream ID is lower than the latest")
+					ok := dropHeaders(fr)
 					ReleaseFrameHeader(fr)
+					if !ok {
+						break loop
+					}
 					continue
 				}
 
@@ -1032,8 +1081,9 @@ loop:
 				nstrm := strms.getPrevious(FrameHeaders)
 				if nstrm != nil && !nstrm.headersFinished {
 					sc.writeError(nstrm, NewGoAwayError(ProtocolError, "previous stream headers not ended"))
+					sc.signalConnError()
 					ReleaseFrameHeader(fr)
-					continue
+					break loop
 				}
 
 				for len(strms) != 0 {
@@ -1102,14 +1152,6 @@ loop:
 				if sc.responseComplete(strm) {
 					strm.SetState(StreamStateClosed)
 				}
-			}
-
-			// Fallback: if the client signaled EndStream on the request but the
-			// state machine didn't land in HalfClosed (for example due to some
-			// unexpected sequencing), ensure the response still starts once.
-			if !strm.responseStarted && fr.Type() == FrameHeaders && fr.Flags().Has(FlagEndStream) {
-				strm.responseStarted = true
-				sc.handleEndRequest(strm)
 			}
 
 			if strm.State() == StreamStateClosed {
@@ -1331,11 +1373,7 @@ func (sc *serverConn) handleFrame(strm *Stream, fr *FrameHeader) error {
 		}
 
 		if fr.Flags().Has(FlagEndHeaders) {
-			// headers are only finished if there's no previousHeaderBytes
-			strm.headersFinished = len(strm.previousHeaderBytes) == 0
-			if !strm.headersFinished {
-				return NewGoAwayError(CompressionError, "END_HEADERS received on an incomplete stream")
-			}
+			strm.headersFinished = true
 
 			requestEnds := fr.Flags().Has(FlagEndStream) || strm.pendingEndStream
 			if requestEnds {
@@ -1344,7 +1382,7 @@ func (sc *serverConn) handleFrame(strm *Stream, fr *FrameHeader) error {
 				}
 			}
 
-			if strm.headersFinished && strm.pendingEndStream {
+			if strm.pendingEndStream {
 				strm.SetState(StreamStateHalfClosed)
 				strm.pendingEndStream = false
 			}
@@ -1434,6 +1472,10 @@ func (sc *serverConn) handleFrame(strm *Stream, fr *FrameHeader) error {
 	return err
 }
 
+// handleHeaderFrame decodes the headers in a HEADERS or CONTINUATION frame.
+//
+// It returns an error that only concerns the stream once all of its headers are
+// decoded, which can be in a later frame.
 func (sc *serverConn) handleHeaderFrame(strm *Stream, fr *FrameHeader) error {
 	if strm.headersFinished {
 		// Once the initial request header block is complete, the only valid
@@ -1480,7 +1522,6 @@ func (sc *serverConn) handleHeaderFrame(strm *Stream, fr *FrameHeader) error {
 
 	hf := AcquireHeaderField()
 	defer ReleaseHeaderField(hf)
-	req := &strm.ctx.Request
 
 	var err error
 
@@ -1511,100 +1552,11 @@ func (sc *serverConn) handleHeaderFrame(strm *Stream, fr *FrameHeader) error {
 			return NewGoAwayError(CompressionError, "header list size exceeds SETTINGS_MAX_HEADER_LIST_SIZE")
 		}
 
-		k, v := hf.KeyBytes(), hf.ValueBytes()
-		if !isValidHTTP2HeaderName(k) {
-			return NewResetStreamError(ProtocolError, "invalid header field name")
-		}
-
-		if hf.IsPseudo() {
-			// Pseudo-headers MUST NOT appear in trailers (RFC 7540 §8.1.2.1).
-			if strm.isTrailer {
-				return NewResetStreamError(ProtocolError, "pseudo-header in trailer")
-			}
-
-			if strm.regularHeaderSeen {
-				return NewResetStreamError(ProtocolError, "pseudo-header after regular header")
-			}
-
-			switch {
-			case bytes.Equal(k, StringMethod):
-				if strm.seenMethod {
-					return NewResetStreamError(ProtocolError, "duplicate pseudo-header :method")
-				}
-
-				strm.seenMethod = true
-				strm.isConnect = bytes.Equal(v, StringCONNECT)
-				if strm.isConnect && (strm.seenPath || strm.seenScheme) {
-					return NewResetStreamError(ProtocolError, "CONNECT must not include :path or :scheme")
-				}
-				req.Header.SetMethodBytes(v)
-			case bytes.Equal(k, StringPath):
-				if strm.seenPath {
-					return NewResetStreamError(ProtocolError, "duplicate pseudo-header :path")
-				}
-
-				if strm.isConnect {
-					return NewResetStreamError(ProtocolError, "CONNECT must not include :path or :scheme")
-				}
-
-				if len(v) == 0 {
-					return NewResetStreamError(ProtocolError, ":path pseudo-header must not be empty")
-				}
-				if v[0] != '/' && !(len(v) == 1 && v[0] == '*') {
-					return NewResetStreamError(ProtocolError, ":path pseudo-header must be origin-form")
-				}
-
-				strm.seenPath = true
-				req.Header.SetRequestURIBytes(v)
-			case bytes.Equal(k, StringScheme):
-				if strm.seenScheme {
-					return NewResetStreamError(ProtocolError, "duplicate pseudo-header :scheme")
-				}
-
-				if strm.isConnect {
-					return NewResetStreamError(ProtocolError, "CONNECT must not include :path or :scheme")
-				}
-
-				strm.seenScheme = true
-				strm.scheme = append(strm.scheme[:0], v...)
-			case bytes.Equal(k, StringAuthority):
-				if strm.seenAuthority {
-					return NewResetStreamError(ProtocolError, "duplicate pseudo-header :authority")
-				}
-
-				strm.seenAuthority = true
-				req.Header.SetHostBytes(v)
-				req.Header.AddBytesV("Host", v)
-			default:
-				return NewResetStreamError(ProtocolError, fmt.Sprintf("unknown pseudo-header %s", k))
-			}
-		} else {
-			if forbidden, name := isForbiddenHeader(k, v); forbidden {
-				return NewGoAwayError(ProtocolError, fmt.Sprintf("forbidden header field %s", name))
-			}
-
-			strm.regularHeaderSeen = true
-
-			switch {
-			case bytes.Equal(k, StringUserAgent):
-				req.Header.SetUserAgentBytes(v)
-			case bytes.Equal(k, StringContentType):
-				req.Header.SetContentTypeBytes(v)
-			case bytes.Equal(k, StringContentLength):
-				contentLength, parseErr := parseContentLength(v)
-				if parseErr != nil {
-					return NewResetStreamError(ProtocolError, "invalid content-length header")
-				}
-				if strm.contentLength >= 0 && strm.contentLength != contentLength {
-					return NewResetStreamError(ProtocolError, "conflicting content-length header")
-				}
-				if contentLength > int64(math.MaxInt) {
-					return NewResetStreamError(ProtocolError, "invalid content-length header")
-				}
-				strm.contentLength = contentLength
-				req.Header.SetBytesKV(k, v)
-			default:
-				req.Header.AddBytesKV(k, v)
+		// Keep decoding after an error, see headerErr.
+		if strm.headerErr == nil {
+			strm.headerErr = applyHeaderField(strm, hf)
+			if isConnectionError(strm.headerErr) {
+				return strm.headerErr
 			}
 		}
 
@@ -1613,9 +1565,17 @@ func (sc *serverConn) handleHeaderFrame(strm *Stream, fr *FrameHeader) error {
 
 	strm.headerBlockNum++
 
-	if err == nil && fr.Flags().Has(FlagEndHeaders) && len(strm.previousHeaderBytes) == 0 {
+	if err == nil && fr.Flags().Has(FlagEndHeaders) {
+		if len(strm.previousHeaderBytes) != 0 {
+			return NewGoAwayError(CompressionError, "END_HEADERS received on an incomplete stream")
+		}
+
 		// Reset list-size counter for the next header block.
 		strm.headerListSize = 0
+
+		if strm.headerErr != nil {
+			return strm.headerErr
+		}
 
 		if strm.isTrailer {
 			// Trailers do not need pseudo-header validation; we are done.
@@ -1640,6 +1600,110 @@ func (sc *serverConn) handleHeaderFrame(strm *Stream, fr *FrameHeader) error {
 	}
 
 	return err
+}
+
+// applyHeaderField validates a header field and adds it to the request.
+func applyHeaderField(strm *Stream, hf *HeaderField) error {
+	req := &strm.ctx.Request
+
+	k, v := hf.KeyBytes(), hf.ValueBytes()
+	if !isValidHTTP2HeaderName(k) {
+		return NewResetStreamError(ProtocolError, "invalid header field name")
+	}
+
+	if hf.IsPseudo() {
+		// Pseudo-headers MUST NOT appear in trailers (RFC 7540 §8.1.2.1).
+		if strm.isTrailer {
+			return NewResetStreamError(ProtocolError, "pseudo-header in trailer")
+		}
+
+		if strm.regularHeaderSeen {
+			return NewResetStreamError(ProtocolError, "pseudo-header after regular header")
+		}
+
+		switch {
+		case bytes.Equal(k, StringMethod):
+			if strm.seenMethod {
+				return NewResetStreamError(ProtocolError, "duplicate pseudo-header :method")
+			}
+
+			strm.seenMethod = true
+			strm.isConnect = bytes.Equal(v, StringCONNECT)
+			if strm.isConnect && (strm.seenPath || strm.seenScheme) {
+				return NewResetStreamError(ProtocolError, "CONNECT must not include :path or :scheme")
+			}
+			req.Header.SetMethodBytes(v)
+		case bytes.Equal(k, StringPath):
+			if strm.seenPath {
+				return NewResetStreamError(ProtocolError, "duplicate pseudo-header :path")
+			}
+
+			if strm.isConnect {
+				return NewResetStreamError(ProtocolError, "CONNECT must not include :path or :scheme")
+			}
+
+			if len(v) == 0 {
+				return NewResetStreamError(ProtocolError, ":path pseudo-header must not be empty")
+			}
+			if v[0] != '/' && !(len(v) == 1 && v[0] == '*') {
+				return NewResetStreamError(ProtocolError, ":path pseudo-header must be origin-form")
+			}
+
+			strm.seenPath = true
+			req.Header.SetRequestURIBytes(v)
+		case bytes.Equal(k, StringScheme):
+			if strm.seenScheme {
+				return NewResetStreamError(ProtocolError, "duplicate pseudo-header :scheme")
+			}
+
+			if strm.isConnect {
+				return NewResetStreamError(ProtocolError, "CONNECT must not include :path or :scheme")
+			}
+
+			strm.seenScheme = true
+			strm.scheme = append(strm.scheme[:0], v...)
+		case bytes.Equal(k, StringAuthority):
+			if strm.seenAuthority {
+				return NewResetStreamError(ProtocolError, "duplicate pseudo-header :authority")
+			}
+
+			strm.seenAuthority = true
+			req.Header.SetHostBytes(v)
+			req.Header.AddBytesV("Host", v)
+		default:
+			return NewResetStreamError(ProtocolError, fmt.Sprintf("unknown pseudo-header %s", k))
+		}
+	} else {
+		if forbidden, name := isForbiddenHeader(k, v); forbidden {
+			return NewGoAwayError(ProtocolError, fmt.Sprintf("forbidden header field %s", name))
+		}
+
+		strm.regularHeaderSeen = true
+
+		switch {
+		case bytes.Equal(k, StringUserAgent):
+			req.Header.SetUserAgentBytes(v)
+		case bytes.Equal(k, StringContentType):
+			req.Header.SetContentTypeBytes(v)
+		case bytes.Equal(k, StringContentLength):
+			contentLength, parseErr := parseContentLength(v)
+			if parseErr != nil {
+				return NewResetStreamError(ProtocolError, "invalid content-length header")
+			}
+			if strm.contentLength >= 0 && strm.contentLength != contentLength {
+				return NewResetStreamError(ProtocolError, "conflicting content-length header")
+			}
+			if contentLength > int64(math.MaxInt) {
+				return NewResetStreamError(ProtocolError, "invalid content-length header")
+			}
+			strm.contentLength = contentLength
+			req.Header.SetBytesKV(k, v)
+		default:
+			req.Header.AddBytesKV(k, v)
+		}
+	}
+
+	return nil
 }
 
 func validateContentLengthState(strm *Stream, endStream bool) error {

@@ -142,10 +142,13 @@ func newServerWithPeer(t *testing.T, cnf ServerConfig, credit int, body []byte) 
 func newServerAndPeer(t *testing.T, cnf ServerConfig, credit int, body []byte) (*Server, *framePeer) {
 	t.Helper()
 
-	s := &Server{
-		s:   &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) { ctx.SetBody(body) }},
-		cnf: cnf,
-	}
+	return newHandlerAndPeer(t, cnf, credit, func(ctx *fasthttp.RequestCtx) { ctx.SetBody(body) })
+}
+
+func newHandlerAndPeer(t *testing.T, cnf ServerConfig, credit int, h fasthttp.RequestHandler) (*Server, *framePeer) {
+	t.Helper()
+
+	s := &Server{s: &fasthttp.Server{Handler: h}, cnf: cnf}
 	s.cnf.defaults()
 
 	pipes := fasthttputil.NewPipeConns()
