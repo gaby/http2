@@ -44,7 +44,7 @@ type Stream struct {
 	window     int64
 	sendWindow int64
 
-	// keeps track of the number of header blocks received
+	// keeps track of the number of frames received for the current header block
 	headerBlockNum int
 
 	contentLength     int64

@@ -100,6 +100,38 @@ func TestServerHandlesRequestAfterAllHeaders(t *testing.T) {
 	require.Equal(t, "/ x-user=me", <-calls)
 }
 
+// A client may change the size of its header table between the headers and the
+// trailers of a request. Go's client does when it gets the settings of the server
+// in the meantime.
+func TestServerAcceptsTableSizeUpdateInTrailers(t *testing.T) {
+	c, calls := newHeaderPeer(t, ServerConfig{})
+
+	c.headers(1, FlagEndHeaders, request("/"))
+	c.write(1, headerBlock(true, append(tableSizeUpdate, encodeFields(c.enc, indexed("x-user", "me"))...)...))
+	require.Equal(t, FrameHeaders, c.next(1).Type())
+	require.Equal(t, "/ x-user=me", <-calls)
+
+	c.headers(3, FlagEndStream|FlagEndHeaders, request("/next"), indexed("x-user", "me"))
+	require.Equal(t, FrameHeaders, c.next(3).Type())
+	require.Equal(t, "/next x-user=me", <-calls)
+}
+
+// The size may only change at the start of a header block, not in the middle.
+func TestServerRejectsTableSizeUpdateInsideHeaders(t *testing.T) {
+	c, calls := newHeaderPeer(t, ServerConfig{})
+
+	c.headers(1, FlagEndStream, request("/"))
+	cont := AcquireFrame(FrameContinuation).(*Continuation)
+	cont.SetHeader(append(tableSizeUpdate, encodeFields(c.enc, indexed("x-user", "me"))...))
+	cont.SetEndHeaders(true)
+	c.write(1, cont)
+
+	fr := c.next(0)
+	require.Equal(t, FrameGoAway, fr.Type())
+	require.Equal(t, CompressionError, fr.Body().(*GoAway).Code())
+	require.Empty(t, calls)
+}
+
 func TestConnKeepsHeaderTableInSync(t *testing.T) {
 	for name, block := range map[string]func(enc *HPACK) Frame{
 		"malformed response": func(enc *HPACK) Frame {
@@ -168,6 +200,9 @@ type testField struct {
 func plain(key, value string) testField   { return testField{key: key, value: value} }
 func indexed(key, value string) testField { return testField{key: key, value: value, index: true} }
 func request(path string) testField       { return testField{path: path} }
+
+// tableSizeUpdate sets the size of the header table to 4096, which is the default.
+var tableSizeUpdate = []byte{0x3f, 0xe1, 0x1f}
 
 func encodeFields(enc *HPACK, fields ...testField) (block []byte) {
 	hf := AcquireHeaderField()
