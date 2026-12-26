@@ -72,6 +72,11 @@ type Stream struct {
 	headersFinished  bool
 	pendingEndStream bool
 
+	// headerErr is the first error in the headers that only concerns the stream.
+	// The rest of them still has to be decoded, because all streams share the
+	// header table, so the error is only returned at the end.
+	headerErr error
+
 	// Header validation tracking
 	regularHeaderSeen bool
 	seenMethod        bool
@@ -108,6 +113,7 @@ func NewStream(id uint32, recvWin, sendWin int32) *Stream {
 	strm.headerBlockNum = 0
 	strm.headerListSize = 0
 	strm.isTrailer = false
+	strm.headerErr = nil
 	strm.regularHeaderSeen = false
 	strm.seenMethod = false
 	strm.seenScheme = false

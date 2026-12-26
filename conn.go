@@ -902,6 +902,10 @@ func (c *Conn) readLoop() {
 			} else if err := c.readStream(fr, r); err != nil {
 				c.finish(r, fr.Stream(), err)
 
+				if isConnectionError(err) {
+					c.setLastErr(err)
+					break
+				}
 				if errors.Is(err, FlowControlError) {
 					break
 				}
@@ -914,8 +918,7 @@ func (c *Conn) readLoop() {
 					break
 				}
 			}
-		} else if err := c.readStream(fr, nil); err != nil {
-			// There is no request to fail, but the connection can't decode headers anymore.
+		} else if err := c.readStream(fr, nil); isConnectionError(err) {
 			c.setLastErr(err)
 			break
 		}
@@ -1274,6 +1277,12 @@ func (c *Conn) readStream(fr *FrameHeader, ctx *Ctx) (err error) {
 		ctx.updateResponse(func(res *fasthttp.Response) {
 			err = c.readHeader(h.Headers(), res)
 		})
+	case FramePushPromise:
+		// The pushed request is not used, but its headers change the header table.
+		err = c.readHeader(fr.Body().(*PushPromise).header, &fasthttp.Response{})
+		if !isConnectionError(err) {
+			err = nil
+		}
 	case FrameData:
 		data := fr.Body().(*Data)
 		bytesConsumed := fr.Len()
@@ -1327,8 +1336,12 @@ func (c *Conn) updateWindow(streamID uint32, size int) {
 	c.trySendOut(fr)
 }
 
+// readHeader decodes a header block and adds it to the response.
+//
+// It decodes all of it even if the response is malformed, because all streams
+// share the header table. If that fails, it returns a connection error.
 func (c *Conn) readHeader(b []byte, res *fasthttp.Response) error {
-	var err error
+	var err, resErr error
 	hf := AcquireHeaderField()
 	defer ReleaseHeaderField(hf)
 
@@ -1337,14 +1350,15 @@ func (c *Conn) readHeader(b []byte, res *fasthttp.Response) error {
 	for len(b) > 0 {
 		b, err = dec.Next(hf, b)
 		if err != nil {
-			return err
+			return NewGoAwayError(CompressionError, err.Error())
 		}
 
 		if key := hf.KeyBytes(); hf.IsPseudo() && len(key) > 1 {
 			if key[1] == 's' { // status
 				n, err := parseUintBytes(hf.ValueBytes())
 				if err != nil {
-					return err
+					resErr = err
+					continue
 				}
 
 				res.SetStatusCode(n)
@@ -1361,5 +1375,5 @@ func (c *Conn) readHeader(b []byte, res *fasthttp.Response) error {
 		}
 	}
 
-	return nil
+	return resErr
 }
