@@ -195,3 +195,33 @@ func itoa(n int64) string {
 	}
 	return uitoa(uint64(n))
 }
+
+// hasPendingData returns whether data, or the end of the stream, is waiting for
+// flow-control credit.
+func (s *Stream) hasPendingData() bool {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+
+	return len(s.pendingData) > 0 || s.pendingDataEndStream
+}
+
+// takePendingData removes the first n bytes from the pending data and returns
+// them. endStream is true if they are the end of the response.
+func (s *Stream) takePendingData(n int) (data []byte, endStream bool) {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+
+	data, s.pendingData = s.pendingData[:n], s.pendingData[n:]
+	if len(s.pendingData) > 0 {
+		return data, false
+	}
+
+	endStream = s.pendingDataEndStream
+	s.pendingData = nil
+	s.pendingDataEndStream = false
+	if endStream {
+		s.responseEnded = true
+	}
+
+	return data, endStream
+}
