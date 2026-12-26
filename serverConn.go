@@ -82,10 +82,18 @@ type serverConn struct {
 	// maxRequestTime is the max time of a request over one single stream
 	maxRequestTime time.Duration
 	pingInterval   time.Duration
-	// maxIdleTime is the max time a client can be connected without sending any REQUEST.
-	// As highlighted, PING/PONG frames are completely excluded.
-	//
-	// Therefore, a client that didn't send a request for more than `maxIdleTime` will see it's connection closed.
+
+	// started is when Serve was called, and lastActive the time from then to the
+	// last sign that the connection is in use, see checkIdle.
+	started    time.Time
+	lastActive atomic.Int64
+
+	// workingHandlers is the number of handlers that don't wait for the client.
+	workingHandlers atomic.Int32
+
+	// maxIdleTime is the max time the server waits for the client, be it for a request
+	// or for anything else. After that, the client will see its connection closed.
+	// PING frames don't count as a sign of life.
 	maxIdleTime time.Duration
 
 	// enqueueTimeout overrides defaultEnqueueTimeout when non-zero.
@@ -191,6 +199,36 @@ const (
 	rstRateMax    = 100         // maximum RST_STREAM frames per window
 	rstRateWindow = time.Second // sliding window duration
 )
+
+// markActive notes that the connection is in use.
+func (sc *serverConn) markActive() {
+	if sc.maxIdleTime > 0 {
+		sc.lastActive.Store(int64(time.Since(sc.started)))
+	}
+}
+
+// checkIdle closes the connection if it is idle for maxIdleTime, and checks again
+// later otherwise.
+//
+// The connection is idle while the server only waits for the client: for the next
+// request, for the rest of one, or for the client to take a response.
+func (sc *serverConn) checkIdle() {
+	left := sc.maxIdleTime
+	if sc.workingHandlers.Load() == 0 {
+		left -= time.Since(sc.started) - time.Duration(sc.lastActive.Load())
+	}
+
+	switch {
+	case left > 0:
+		sc.resetMaxIdleTimer(left)
+	case sc.isClosed():
+		// The client got a GOAWAY already, but it doesn't end its requests.
+		sc.closeCloser()
+		sc.signalConnClose()
+	default:
+		sc.closeIdleConn()
+	}
+}
 
 func (sc *serverConn) closeIdleConn() {
 	if sc.isClosed() || sc.closing.Load() {
@@ -372,7 +410,8 @@ func (sc *serverConn) Serve() error {
 	sc.clientMaxFrameSize.Store(int64(defaultDataFrameSize))
 
 	if sc.maxIdleTime > 0 {
-		sc.maxIdleTimer = time.AfterFunc(sc.maxIdleTime, sc.closeIdleConn)
+		sc.started = time.Now()
+		sc.maxIdleTimer = time.AfterFunc(sc.maxIdleTime, sc.checkIdle)
 	}
 	sc.timerMu.Unlock()
 
@@ -457,10 +496,10 @@ func (sc *serverConn) resetMaxRequestTimer(d time.Duration) {
 	sc.timerMu.Unlock()
 }
 
-func (sc *serverConn) resetMaxIdleTimer() {
+func (sc *serverConn) resetMaxIdleTimer(d time.Duration) {
 	sc.timerMu.Lock()
-	if sc.maxIdleTimer != nil {
-		sc.maxIdleTimer.Reset(sc.maxIdleTime)
+	if sc.maxIdleTimer != nil && !sc.closing.Load() {
+		sc.maxIdleTimer.Reset(d)
 	}
 	sc.timerMu.Unlock()
 }
@@ -476,20 +515,6 @@ func (sc *serverConn) stopPingTimer() {
 
 func (sc *serverConn) isClosed() bool {
 	return atomic.LoadInt32((*int32)(&sc.state)) == int32(connStateClosed)
-}
-
-// isIdleReadTimeout reports whether err came from the idle-timeout read
-// deadline backstop rather than from a shutdown already in progress.
-// The shutdown flags are checked so connection teardown does not get mistaken
-// for an idle timeout that still needs a graceful GOAWAY.
-func (sc *serverConn) isIdleReadTimeout(err error) bool {
-	var netErr net.Error
-	isTimeout := errors.Is(err, os.ErrDeadlineExceeded) ||
-		(errors.As(err, &netErr) && netErr.Timeout())
-	return isTimeout &&
-		sc.maxIdleTime > 0 &&
-		!sc.closing.Load() &&
-		!sc.connErr.Load()
 }
 
 func (sc *serverConn) handlePing(ping *Ping) {
@@ -645,14 +670,6 @@ func (sc *serverConn) readLoop() (err error) {
 			if errors.As(err, &h2Err) && isConnectionError(h2Err) {
 				sc.writeError(nil, h2Err)
 				sc.signalConnError()
-			}
-
-			if sc.isIdleReadTimeout(err) {
-				// The socket read deadline is an idle-timeout backstop. If it wins
-				// the race against maxIdleTimer, still send GOAWAY so peers observe
-				// a graceful idle shutdown instead of a raw transport error.
-				sc.closeIdleConn()
-				err = nil
 			}
 
 			break
@@ -882,9 +899,12 @@ func (sc *serverConn) handleStreams() {
 		strm.responseStarted = true
 		strm.handling = true
 
+		sc.workingHandlers.Add(1)
 		sc.handlers.Go(func() {
-
 			sc.serveRequest(strm)
+
+			sc.markActive()
+			sc.workingHandlers.Add(-1)
 
 			select {
 			case handled <- strm:
@@ -1034,11 +1054,7 @@ loop:
 				return
 			}
 
-			// Ensure idle connections close even if the idle timer is lost; keep
-			// a read deadline aligned with maxIdleTime after each client frame.
-			if sc.maxIdleTime > 0 && sc.c != nil {
-				_ = sc.c.SetReadDeadline(time.Now().Add(sc.maxIdleTime))
-			}
+			sc.markActive()
 
 			wasClosing := isClosing()
 
@@ -1203,10 +1219,6 @@ loop:
 					}
 
 					break
-				}
-
-				if sc.maxIdleTimer != nil {
-					sc.resetMaxIdleTimer()
 				}
 			}
 
@@ -2111,9 +2123,18 @@ func (sc *serverConn) waitForCredit(strm *Stream) bool {
 			break
 		}
 
+		sc.markActive()
+		sc.workingHandlers.Add(-1)
+
+		done := false
 		select {
 		case <-flushed:
 		case <-sc.streamsDone:
+			done = true
+		}
+
+		sc.workingHandlers.Add(1)
+		if done {
 			return false
 		}
 	}
@@ -2339,6 +2360,11 @@ func (sc *serverConn) writeLoop() {
 			buffered = 0
 		} else if err == nil {
 			buffered++
+		}
+
+		if fr.Type() == FrameData {
+			// The client takes a response, however slowly. Pings don't count.
+			sc.markActive()
 		}
 
 		ReleaseFrameHeader(fr)
