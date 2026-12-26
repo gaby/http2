@@ -1019,7 +1019,8 @@ func (c *Conn) openStream(fr *FrameHeader, ctx *Ctx) (body []byte, ok bool) {
 			return
 		}
 
-		hf.SetBytes(ToLower(k), v)
+		hf.SetBytes(k, v)
+		ToLower(hf.key) // not k, which can be a constant that other goroutines use
 		enc.AppendHeaderField(h, hf, false)
 	})
 

@@ -38,7 +38,8 @@ type ServerConfig struct {
 	PingInterval time.Duration
 
 	// MaxConcurrentStreams is the maximum number of concurrent streams
-	// the server will allow per connection.
+	// the server will allow per connection. It is also the maximum number of
+	// handlers that run at the same time for a connection.
 	// A value of 0 uses the default of 1024.
 	MaxConcurrentStreams int
 

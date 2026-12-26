@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -202,10 +203,19 @@ func testIssue52(t *testing.T) {
 		c.bw.Flush()
 	}
 
-	// expect [GOAWAY, RESET, HEADERS, DATA, HEADERS, DATA]
-	expect := []FrameType{
-		FrameGoAway, FrameResetStream, FrameHeaders,
-		FrameData, FrameHeaders, FrameData,
+	// The server refuses stream 11, but it still answers streams 3 and 9. It handles
+	// them at the same time, so only the order on each stream is fixed.
+	type streamFrame struct {
+		stream uint32
+		kind   FrameType
+	}
+	expect := []streamFrame{
+		{0, FrameGoAway},
+		{h4.Stream(), FrameResetStream},
+		{h1.Stream(), FrameHeaders},
+		{h1.Stream(), FrameData},
+		{h2.Stream(), FrameHeaders},
+		{h2.Stream(), FrameData},
 	}
 
 	// Set read deadline to prevent hanging
@@ -221,15 +231,16 @@ func testIssue52(t *testing.T) {
 			continue
 		}
 
-		next := expect[0]
-		require.Equal(t, next, fr.Type(), "unexpected frame type")
+		i := slices.IndexFunc(expect, func(next streamFrame) bool { return next.stream == fr.Stream() })
+		require.GreaterOrEqual(t, i, 0, "unexpected %s on stream %d", fr.Type(), fr.Stream())
+		require.Equal(t, expect[i].kind, fr.Type(), "unexpected frame type on stream %d", fr.Stream())
 
 		if fr.Type() == FrameResetStream {
 			rst := fr.Body().(*RstStream)
 			require.Equal(t, RefusedStreamError, rst.Code(), "expected RefusedStreamError")
 		}
 
-		expect = expect[1:]
+		expect = slices.Delete(expect, i, i+1)
 		ReleaseFrameHeader(fr)
 	}
 

@@ -69,8 +69,27 @@ Each incoming connection spawns `ServeConn`, which:
 - **writeLoop**: drains the `writer` channel and flushes frames to the TCP
   connection with batching (flush every 10 frames or when the channel is empty).
 - **handleStreams**: processes stream lifecycle — creates streams on HEADERS,
-  manages the request/response cycle, enforces max concurrent streams, handles
-  timeouts and idle connections.
+  starts a handler for each complete request, enforces max concurrent streams,
+  handles timeouts and idle connections.
+
+### Request handlers
+
+Each request is handled in its own goroutine (`serveRequest`), which also sends
+the response. A slow handler or a long streamed response doesn't hold up the other
+requests on the connection.
+
+- Handlers of one connection share its response header table, so `sendHeaders`
+  encodes and queues headers under the same lock (`encMu`). Data is queued in order
+  under `streamsMu`.
+- `MaxConcurrentStreams` limits the handlers as well. If the client cancels a
+  request, its handler still counts until it returns, so that a client can't start
+  any number of handlers by canceling requests (CVE-2023-44487).
+- The `RequestCtx` belongs to the handler until its response is sent, even if the
+  request is canceled in the meantime.
+- A streamed response waits for the client to take the data. It ends with an error
+  if the request is canceled or the connection is closed.
+- If a handler panics, the client gets a 500 response. If that happens while the
+  body is streamed, the stream is reset.
 
 ### Flow control
 

@@ -149,6 +149,13 @@ func newHandlerAndPeer(t *testing.T, cnf ServerConfig, credit int, h fasthttp.Re
 	t.Helper()
 
 	s := &Server{s: &fasthttp.Server{Handler: h}, cnf: cnf}
+
+	return s, servePeer(t, s, credit)
+}
+
+func servePeer(t *testing.T, s *Server, credit int) *framePeer {
+	t.Helper()
+
 	s.cnf.defaults()
 
 	pipes := fasthttputil.NewPipeConns()
@@ -174,7 +181,7 @@ func newHandlerAndPeer(t *testing.T, cnf ServerConfig, credit int, h fasthttp.Re
 		client.write(0, windowUpdate(credit))
 	}
 
-	return s, client
+	return client
 }
 
 func (p *framePeer) get(stream uint32) {

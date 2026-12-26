@@ -100,7 +100,17 @@ type serverConn struct {
 	closerOnce      sync.Once
 	writerCloseOnce sync.Once
 
-	encMu sync.Mutex // guards enc
+	// encMu guards enc. Whoever encodes headers must also queue them while holding
+	// it, see sendHeaders.
+	encMu sync.Mutex
+
+	// handlers counts the running handlers, see serveRequest.
+	handlers sync.WaitGroup
+
+	// streamsDone is closed when handleStreams returns. The client can't grant
+	// credit for a stream after that.
+	streamsDone chan struct{}
+
 	// clientSMu guards access to clientS
 	clientSMu sync.Mutex
 
@@ -414,6 +424,7 @@ func (sc *serverConn) Serve() error {
 	close(sc.reader)
 	sc.close()
 	<-writerDone
+	sc.handlers.Wait()
 
 	// Close the closer channel after all goroutines have finished to ensure
 	// the handleSettings goroutine can exit cleanly.
@@ -777,9 +788,23 @@ func (sc *serverConn) handleStreams() {
 		}
 	}()
 
+	sc.streamsDone = make(chan struct{})
+	stop := sync.OnceFunc(func() { close(sc.streamsDone) })
+	defer stop()
+
 	var strms Streams
 	var reqTimerArmed bool
 	var openStreams int
+
+	// handled gets each stream whose handler has returned. It has a buffer, so that
+	// most handlers don't have to wait for this goroutine.
+	handled := make(chan *Stream, 128)
+
+	// canceledHandlers is the number of handlers that still run although their
+	// stream was closed. They count against the maximum number of streams, or a
+	// client could start any number of them by canceling its requests
+	// (CVE-2023-44487).
+	var canceledHandlers int
 
 	// maxTrackedClosedStreams bounds closedStrms. On a long-lived connection the
 	// total number of streams served is unbounded and IDs strictly increase, so
@@ -825,7 +850,15 @@ func (sc *serverConn) handleStreams() {
 		markClosed(strmID)
 		strms.Del(strmID)
 
-		ctxPool.Put(strm.ctx)
+		switch {
+		case !strm.handling:
+			ctxPool.Put(strm.ctx)
+		case !sc.responseComplete(strm):
+			// The handler goes on, but its response is not needed anymore.
+			strm.canceled.Store(true)
+			sc.dropResponse(strm)
+			canceledHandlers++
+		}
 
 		if sc.debug {
 			sc.logger.Printf("Stream destroyed %d. Open streams: %d\n", strmID, openStreams)
@@ -841,6 +874,72 @@ func (sc *serverConn) handleStreams() {
 				closeStream(strm)
 			}
 		}
+	}
+
+	// startHandler calls the handler for a complete request, and sends its
+	// response, without holding up the other streams.
+	startHandler := func(strm *Stream) {
+		strm.responseStarted = true
+		strm.handling = true
+
+		sc.handlers.Go(func() {
+
+			sc.serveRequest(strm)
+
+			select {
+			case handled <- strm:
+			case <-sc.streamsDone:
+			}
+		})
+	}
+
+	// armRequestTimer sets the timer for the first request that has to be received
+	// in time.
+	armRequestTimer := func() {
+		if reqTimerArmed || sc.maxRequestTime <= 0 {
+			return
+		}
+
+		for _, strm := range strms {
+			// the first in the stream list might have started with a PushPromise
+			if strm.origType != FrameHeaders || strm.handling {
+				continue
+			}
+
+			reqTimerArmed = true
+			// if the time is negative or zero it triggers imm
+			when := time.Until(strm.startedAt.Add(sc.maxRequestTime))
+			sc.resetMaxRequestTimer(when)
+
+			if sc.debug {
+				sc.logger.Printf("Next request will timeout in %f seconds\n", when.Seconds())
+			}
+
+			return
+		}
+	}
+
+	// canCloseAfterGoAway returns whether all streams that the server still wanted
+	// to finish when it sent a GOAWAY are closed.
+	canCloseAfterGoAway := func() bool {
+		ref := sc.closeRef.Load()
+		// if there's no reference, then just close the connection
+		if ref == 0 {
+			return false
+		}
+
+		for _, strm := range strms {
+			// if the stream is here, then it's not closed yet
+			if strm.origType == FrameHeaders && strm.ID() <= ref {
+				return false
+			}
+		}
+
+		return true
+	}
+
+	isClosing := func() bool {
+		return atomic.LoadInt32((*int32)(&sc.state)) == int32(connStateClosed)
 	}
 
 	// dropped is the stream whose headers are being dropped, until they end.
@@ -887,20 +986,11 @@ loop:
 
 			closeFinished()
 
-			deleteUntil := 0
-			for _, strm := range strms {
+			for _, strm := range slices.Clone(strms) {
 				// the request is due if the startedAt time + maxRequestTime is in the past
-				isDue := time.Now().After(
-					strm.startedAt.Add(sc.maxRequestTime))
-				if !isDue {
-					break
+				if strm.handling || time.Since(strm.startedAt) <= sc.maxRequestTime {
+					continue
 				}
-
-				deleteUntil++
-			}
-
-			for deleteUntil > 0 {
-				strm := strms[0]
 
 				if sc.debug {
 					sc.logger.Printf("Stream timed out: %d\n", strm.ID())
@@ -910,27 +1000,37 @@ loop:
 				// set the state to closed in case it comes back to life later
 				strm.SetState(StreamStateClosed)
 				closeStream(strm)
-
-				deleteUntil--
 			}
 
-			if len(strms) != 0 && sc.maxRequestTime > 0 {
-				// the first in the stream list might have started with a PushPromise
-				strm := strms.GetFirstOf(FrameHeaders)
-				if strm != nil {
-					reqTimerArmed = true
-					// try to arm the timer
-					when := strm.startedAt.Add(sc.maxRequestTime).Sub(time.Now())
-					// if the time is negative or zero it triggers imm
-					sc.resetMaxRequestTimer(when)
+			armRequestTimer()
+		case strm := <-handled:
+			strm.handling = false
 
-					if sc.debug {
-						sc.logger.Printf("Next request will timeout in %f seconds\n", when.Seconds())
-					}
+			if strm.State() == StreamStateClosed {
+				if strm.canceled.Load() {
+					canceledHandlers--
 				}
+				ctxPool.Put(strm.ctx)
+				continue
+			}
+
+			if sc.responseComplete(strm) {
+				strm.SetState(StreamStateClosed)
+				closeStream(strm)
+			} else {
+				armRequestTimer()
+			}
+
+			// There may be no more frames that lead to the same check below.
+			if isClosing() && canCloseAfterGoAway() {
+				break loop
 			}
 		case fr, ok := <-sc.reader:
 			if !ok {
+				// The client doesn't send anything anymore, but it may still wait
+				// for the responses. Without credit, the handlers can't be stuck.
+				stop()
+				sc.handlers.Wait()
 				return
 			}
 
@@ -940,7 +1040,7 @@ loop:
 				_ = sc.c.SetReadDeadline(time.Now().Add(sc.maxIdleTime))
 			}
 
-			isClosing := atomic.LoadInt32((*int32)(&sc.state)) == int32(connStateClosed)
+			wasClosing := isClosing()
 
 			var strm *Stream
 			if fr.Stream() <= sc.lastID {
@@ -1001,9 +1101,9 @@ loop:
 
 				// if the client has more open streams than the maximum allowed OR
 				//   the connection is closing, then refuse the stream
-				if openStreams >= int(sc.st.maxStreams) || isClosing {
+				if openStreams+canceledHandlers >= int(sc.st.maxStreams) || wasClosing {
 					if sc.debug {
-						if isClosing {
+						if wasClosing {
 							sc.logger.Printf("Closing the connection. Rejecting stream %d\n", fr.Stream())
 						} else {
 							sc.logger.Printf("Max open streams reached: %d >= %d\n",
@@ -1066,14 +1166,7 @@ loop:
 					sc.logger.Printf("Stream %d created. Open streams: %d\n", strm.ID(), openStreams)
 				}
 
-				if !reqTimerArmed && sc.maxRequestTime > 0 {
-					reqTimerArmed = true
-					sc.resetMaxRequestTimer(sc.maxRequestTime)
-
-					if sc.debug {
-						sc.logger.Printf("Next request will timeout in %f seconds\n", sc.maxRequestTime.Seconds())
-					}
-				}
+				armRequestTimer()
 			}
 
 			// if we have more than one stream (this one newly created) check if the previous finished sending the headers
@@ -1142,11 +1235,9 @@ loop:
 
 			handleState(fr, strm)
 
-			switch strm.State() {
-			case StreamStateHalfClosed:
+			if strm.State() == StreamStateHalfClosed {
 				if !strm.responseStarted {
-					strm.responseStarted = true
-					sc.handleEndRequest(strm)
+					startHandler(strm)
 				}
 
 				if sc.responseComplete(strm) {
@@ -1158,21 +1249,7 @@ loop:
 				closeStream(strm)
 			}
 
-			if isClosing {
-				ref := sc.closeRef.Load()
-				// if there's no reference, then just close the connection
-				if ref == 0 {
-					break
-				}
-
-				// if we have a ref, then check that all streams previous to that ref are closed
-				for _, strm := range strms {
-					// if the stream is here, then it's not closed yet
-					if strm.origType == FrameHeaders && strm.ID() <= ref {
-						continue loop
-					}
-				}
-
+			if wasClosing && canCloseAfterGoAway() {
 				break loop
 			}
 
@@ -1182,6 +1259,14 @@ loop:
 			ReleaseFrameHeader(fr)
 		}
 	}
+
+	// The connection is about to be closed. Until then, readLoop must not get stuck
+	// with frames that nobody handles.
+	go func() {
+		for fr := range sc.reader {
+			ReleaseFrameHeader(fr)
+		}
+	}()
 }
 
 func (sc *serverConn) writeReset(strm uint32, code ErrorCode) {
@@ -1824,6 +1909,15 @@ const PusherUserValueKey = "h2-pusher"
 // sendPushPromise sends a PUSH_PROMISE frame on the parent stream,
 // advertising a server push for the given method and path.
 func (sc *serverConn) sendPushPromise(parentStrm *Stream, method, path string) {
+	// The client expects the IDs of promised streams to increase. Like headers, see
+	// sendHeaders, they have to be queued in the order in which they are assigned.
+	sc.encMu.Lock()
+	defer sc.encMu.Unlock()
+
+	if parentStrm.canceled.Load() {
+		return
+	}
+
 	promisedID := sc.nextServerStreamID()
 
 	fr := AcquireFrameHeader()
@@ -1838,7 +1932,6 @@ func (sc *serverConn) sendPushPromise(parentStrm *Stream, method, path string) {
 	hf := AcquireHeaderField()
 	var headerBuf []byte
 
-	sc.encMu.Lock()
 	hf.SetBytes(StringMethod, []byte(method))
 	headerBuf = sc.enc.AppendHeader(headerBuf, hf, true)
 
@@ -1853,7 +1946,6 @@ func (sc *serverConn) sendPushPromise(parentStrm *Stream, method, path string) {
 		hf.SetBytes(StringAuthority, host)
 		headerBuf = sc.enc.AppendHeader(headerBuf, hf, true)
 	}
-	sc.encMu.Unlock()
 
 	ReleaseHeaderField(hf)
 	pp.SetHeader(headerBuf)
@@ -1874,6 +1966,39 @@ func (sc *serverConn) nextServerStreamID() uint32 {
 	}
 }
 
+// serveRequest calls the handler for a complete request and sends its response.
+//
+// It runs in a goroutine for each request, at the same time as handleStreams and
+// readLoop. The stream can be canceled at any time, but its ctx is not reused
+// until serveRequest returns.
+func (sc *serverConn) serveRequest(strm *Stream) {
+	defer func() {
+		if err := recover(); err != nil {
+			sc.logger.Printf("sending a response panicked (remote=%s): %s\n%s\n",
+				sc.c.RemoteAddr(), err, debug.Stack())
+			sc.abortResponse(strm)
+		}
+	}()
+
+	sc.handleEndRequest(strm)
+}
+
+// callHandler calls the handler. If it panics, the response is an error, because
+// a panic must not end the process, which serves other requests as well.
+func (sc *serverConn) callHandler(ctx *fasthttp.RequestCtx) {
+	defer func() {
+		if err := recover(); err != nil {
+			sc.logger.Printf("handler panicked (remote=%s): %s\n%s\n", ctx.RemoteAddr(), err, debug.Stack())
+
+			ctx.Response.Reset()
+			ctx.Response.SetStatusCode(fasthttp.StatusInternalServerError)
+			ctx.RemoveUserValue(TrailerUserValueKey)
+		}
+	}()
+
+	sc.h(ctx)
+}
+
 // handleEndRequest dispatches the finished request to the handler.
 func (sc *serverConn) handleEndRequest(strm *Stream) {
 	ctx := strm.ctx
@@ -1889,89 +2014,125 @@ func (sc *serverConn) handleEndRequest(strm *Stream) {
 		})
 	}
 
-	sc.h(ctx)
+	sc.callHandler(ctx)
 
-	hasBody := ctx.Response.IsBodyStream() || len(ctx.Response.Body()) > 0
+	// It may hold resources, also if nobody wants the response anymore.
+	defer func() { _ = ctx.Response.CloseBodyStream() }()
+
+	isStream := ctx.Response.IsBodyStream()
+	hasBody := isStream || len(ctx.Response.Body()) > 0
 	trailers, hasTrailers := ctx.UserValue(TrailerUserValueKey).(map[string]string)
 
-	fr := AcquireFrameHeader()
-	fr.SetStream(strm.ID())
+	sc.sendHeaders(strm, !hasBody && !hasTrailers, func(h *Headers) {
+		fasthttpResponseHeaders(h, &sc.enc, &ctx.Response)
+	})
 
-	h := AcquireFrame(FrameHeaders).(*Headers)
-	h.SetEndHeaders(true)
-	// Only set EndStream on headers if there's no body AND no trailers
-	h.SetEndStream(!hasBody && !hasTrailers)
+	switch {
+	case isStream:
+		streamWriter := acquireStreamWrite()
+		streamWriter.strm = strm
+		streamWriter.sc = sc
+		streamWriter.size = int64(ctx.Response.Header.ContentLength())
+		err := ctx.Response.BodyWriteTo(streamWriter)
+		releaseStreamWrite(streamWriter)
 
-	fr.SetBody(h)
-
-	sc.encMu.Lock()
-	fasthttpResponseHeaders(h, &sc.enc, &ctx.Response)
-	sc.encMu.Unlock()
-
-	sc.enqueueFrame(fr)
-	if !hasBody && !hasTrailers {
-		sc.markResponseEnded(strm)
-	}
-
-	if hasBody {
-		// When trailers follow, the last DATA frame must NOT carry EndStream
-		endStreamOnData := !hasTrailers
-		if ctx.Response.IsBodyStream() {
-			streamWriter := acquireStreamWrite()
-			streamWriter.strm = strm
-			streamWriter.sc = sc
-			streamWriter.writer = sc.writer
-			streamWriter.size = int64(ctx.Response.Header.ContentLength())
-			_ = ctx.Response.BodyWriteTo(streamWriter)
-			releaseStreamWrite(streamWriter)
-		} else {
-			sc.queueData(strm, ctx.Response.Body(), endStreamOnData)
+		if err != nil {
+			sc.abortResponse(strm)
+			return
 		}
+		if !hasTrailers {
+			sc.queueData(strm, nil, true)
+		}
+	case hasBody:
+		// When trailers follow, the last DATA frame must NOT carry EndStream
+		sc.queueData(strm, ctx.Response.Body(), !hasTrailers)
 	}
 
-	if hasTrailers {
+	if hasTrailers && sc.waitForCredit(strm) {
 		sc.sendTrailers(strm, trailers)
 	}
 }
 
-// sendTrailers sends a trailing HEADERS frame with EndStream set.
-func (sc *serverConn) sendTrailers(strm *Stream, trailers map[string]string) {
-	fr := AcquireFrameHeader()
-	fr.SetStream(strm.ID())
+// abortResponse resets a stream whose response can't be completed.
+func (sc *serverConn) abortResponse(strm *Stream) {
+	if sc.dropResponse(strm) {
+		sc.writeReset(strm.ID(), InternalError)
+	}
+}
+
+// dropResponse drops the data of the stream that is not sent yet. It returns false
+// if the response is complete, or was dropped before.
+func (sc *serverConn) dropResponse(strm *Stream) bool {
+	sc.streamsMu.Lock()
+	defer sc.streamsMu.Unlock()
+
+	return strm.dropResponse()
+}
+
+// sendHeaders queues a HEADERS frame, unless the stream is canceled.
+//
+// The client has to decode header blocks in the order in which they were encoded.
+// Other requests send headers at the same time, so encMu is held for both.
+func (sc *serverConn) sendHeaders(strm *Stream, endStream bool, encode func(h *Headers)) {
+	sc.encMu.Lock()
+	defer sc.encMu.Unlock()
+
+	if strm.canceled.Load() {
+		return
+	}
 
 	h := AcquireFrame(FrameHeaders).(*Headers)
 	h.SetEndHeaders(true)
-	h.SetEndStream(true)
+	h.SetEndStream(endStream)
+	encode(h)
 
+	fr := AcquireFrameHeader()
+	fr.SetStream(strm.ID())
 	fr.SetBody(h)
 
-	hf := AcquireHeaderField()
-
-	// Use a stack buffer for key lowercasing to avoid per-trailer allocations.
-	var keyBuf [64]byte
-
-	sc.encMu.Lock()
-	for k, v := range trailers {
-		// Lowercase the key using a stack buffer when possible.
-		var lk []byte
-		if len(k) <= len(keyBuf) {
-			lk = keyBuf[:len(k)]
-		} else {
-			lk = make([]byte, len(k))
-		}
-		copy(lk, k)
-		ToLower(lk)
-
-		hf.SetKeyBytes(lk)
-		hf.SetValue(v)
-		sc.enc.AppendHeaderField(h, hf, false)
+	if endStream {
+		// Before the client gets the frame, as it may open another stream then.
+		sc.markResponseEnded(strm)
 	}
-	sc.encMu.Unlock()
-
-	ReleaseHeaderField(hf)
-
 	sc.enqueueFrame(fr)
-	sc.markResponseEnded(strm)
+}
+
+// waitForCredit waits until the client granted enough credit to send all pending
+// data of the stream, and until that is queued. It returns false if that is not
+// going to happen.
+func (sc *serverConn) waitForCredit(strm *Stream) bool {
+	for {
+		// flushPendingData holds streamsMu until the data it takes is queued.
+		sc.streamsMu.Lock()
+		flushed := strm.whenFlushed()
+		sc.streamsMu.Unlock()
+
+		if flushed == nil {
+			break
+		}
+
+		select {
+		case <-flushed:
+		case <-sc.streamsDone:
+			return false
+		}
+	}
+
+	return !strm.canceled.Load() && !sc.closing.Load()
+}
+
+// sendTrailers sends a trailing HEADERS frame with EndStream set.
+func (sc *serverConn) sendTrailers(strm *Stream, trailers map[string]string) {
+	hf := AcquireHeaderField()
+	defer ReleaseHeaderField(hf)
+
+	sc.sendHeaders(strm, true, func(h *Headers) {
+		for k, v := range trailers {
+			hf.Set(k, v)
+			ToLower(hf.key)
+			sc.enc.AppendHeaderField(h, hf, false)
+		}
+	})
 }
 
 var (
@@ -1986,6 +2147,9 @@ var (
 		},
 	}
 )
+
+// errResponseCanceled means that nobody waits for the rest of a response.
+var errResponseCanceled = errors.New("response canceled")
 
 type streamWrite struct {
 	strm    *Stream
@@ -2032,7 +2196,7 @@ func (s *streamWrite) sendFrame(fr *FrameHeader) {
 }
 
 func (s *streamWrite) Write(body []byte) (n int, err error) {
-	if (s.size <= 0 && s.written > 0) || (s.size > 0 && s.written >= s.size) {
+	if (s.size == 0 && s.written > 0) || (s.size > 0 && s.written >= s.size) {
 		return 0, errors.New("writer closed")
 	}
 
@@ -2066,10 +2230,18 @@ func (s *streamWrite) Write(body []byte) (n int, err error) {
 	n = len(body)
 	s.written += int64(n)
 
-	end := s.size < 0 || s.written >= s.size
-	s.sc.queueData(s.strm, body, end)
+	return n, s.send(body)
+}
 
-	return len(body), nil
+// send sends a part of the body. The end of the stream comes separately, as the
+// last part can't be told from the others. It waits for the client to take the
+// data, or a fast stream could use any amount of memory.
+func (s *streamWrite) send(body []byte) error {
+	if !s.sc.queueData(s.strm, body, false) || !s.sc.waitForCredit(s.strm) {
+		return errResponseCanceled
+	}
+
+	return nil
 }
 
 func (s *streamWrite) ReadFrom(r io.Reader) (num int64, err error) {
@@ -2082,38 +2254,38 @@ func (s *streamWrite) ReadFrom(r io.Reader) (num int64, err error) {
 		}
 	}
 
-	var n int
 	for {
-		n, err = r.Read(buf[0:])
-		if n <= 0 && err == nil {
-			err = errors.New("BUG: io.Reader returned 0, nil")
+		n, readErr := r.Read(buf)
+		if n <= 0 && readErr == nil {
+			readErr = errors.New("BUG: io.Reader returned 0, nil")
 		}
 
-		if err != nil {
-			break
+		// The last data can come together with an io.EOF.
+		if n > 0 {
+			num += int64(n)
+			end := readErr != nil || (s.size >= 0 && num >= s.size)
+
+			if s.sc == nil {
+				fr := AcquireFrameHeader()
+				fr.SetStream(s.strm.ID())
+
+				data := AcquireFrame(FrameData).(*Data)
+				data.SetEndStream(end)
+				data.SetPadding(false)
+				data.SetData(buf[:n])
+				fr.SetBody(data)
+
+				s.sendFrame(fr)
+			} else if err = s.send(buf[:n]); err != nil {
+				break
+			}
+
+			if s.size >= 0 && num >= s.size {
+				break
+			}
 		}
 
-		if s.sc == nil {
-			fr := AcquireFrameHeader()
-			fr.SetStream(s.strm.ID())
-
-			data := AcquireFrame(FrameData).(*Data)
-			data.SetEndStream(err != nil || (s.size >= 0 && num+int64(n) >= s.size))
-			data.SetPadding(false)
-			data.SetData(buf[:n])
-			fr.SetBody(data)
-
-			s.sendFrame(fr)
-		} else {
-			s.sc.queueData(
-				s.strm,
-				buf[:n],
-				err != nil || (s.size >= 0 && num+int64(n) >= s.size),
-			)
-		}
-
-		num += int64(n)
-		if s.size >= 0 && num >= s.size {
+		if err = readErr; err != nil {
 			break
 		}
 	}
@@ -2411,15 +2583,22 @@ func (sc *serverConn) responseComplete(strm *Stream) bool {
 
 // queueData sends data on the stream as far as the flow-control windows allow.
 // The rest waits for flushPendingData, as does everything queued after it.
-func (sc *serverConn) queueData(strm *Stream, data []byte, endStream bool) {
+//
+// It returns false if the stream is canceled or the connection is closing.
+func (sc *serverConn) queueData(strm *Stream, data []byte, endStream bool) bool {
 	if len(data) == 0 && !endStream {
-		return
+		return true
 	}
 
 	for {
 		// Hold streamsMu to ensure atomic operation with handleSettings window
 		// adjustments, and to keep the data of the stream in order.
 		sc.streamsMu.Lock()
+
+		if strm.canceled.Load() || sc.closing.Load() {
+			sc.streamsMu.Unlock()
+			return false
+		}
 
 		n, ok := 0, false
 		if !strm.hasPendingData() {
@@ -2428,7 +2607,7 @@ func (sc *serverConn) queueData(strm *Stream, data []byte, endStream bool) {
 		if !ok {
 			sc.appendPendingData(strm, data, endStream)
 			sc.streamsMu.Unlock()
-			return
+			return true
 		}
 
 		last := n == len(data)
@@ -2439,7 +2618,7 @@ func (sc *serverConn) queueData(strm *Stream, data []byte, endStream bool) {
 		sc.streamsMu.Unlock()
 
 		if last {
-			return
+			return true
 		}
 		data = data[n:]
 	}
@@ -2618,7 +2797,8 @@ func fasthttpResponseHeaders(dst *Headers, hp *HPACK, res *fasthttp.Response) {
 	res.Header.Del("Transfer-Encoding")
 
 	res.Header.VisitAll(func(k, v []byte) {
-		hf.SetBytes(ToLower(k), v)
+		hf.SetBytes(k, v)
+		ToLower(hf.key) // not k, which can be a constant that other goroutines use
 		dst.AppendHeaderField(hp, hf, false)
 	})
 }
