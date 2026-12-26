@@ -866,17 +866,17 @@ func (c *Conn) readLoop() {
 		if ri, ok := c.reqQueued.Load(fr.Stream()); ok {
 			r := ri.(*Ctx)
 
-			err := c.readStream(fr, r.Response)
-			if err == nil {
-				if fr.Flags().Has(FlagEndStream) {
-					c.finish(r, fr.Stream(), nil)
-				}
-			} else {
+			if rst, ok := fr.Body().(*RstStream); ok {
+				// Whatever the code is, only this stream is affected.
+				c.finish(r, fr.Stream(), NewResetStreamError(rst.Code(), "stream reset by the server"))
+			} else if err := c.readStream(fr, r.Response); err != nil {
 				c.finish(r, fr.Stream(), err)
 
 				if errors.Is(err, FlowControlError) {
 					break
 				}
+			} else if fr.Flags().Has(FlagEndStream) {
+				c.finish(r, fr.Stream(), nil)
 			}
 
 			if c.state == connStateClosed {

@@ -328,7 +328,10 @@ func (sc *serverConn) Handshake() error {
 func (sc *serverConn) Serve() error {
 	sc.closer = make(chan struct{}, 1)
 	sc.timerMu.Lock()
-	sc.maxRequestTimer = time.NewTimer(0)
+	// Armed by handleStreams, and only when there is a maxRequestTime. It must not
+	// fire before that: without a maxRequestTime every open stream looks overdue.
+	sc.maxRequestTimer = time.NewTimer(time.Hour)
+	sc.maxRequestTimer.Stop()
 	sc.clientSMu.Lock()
 	initWin := sc.clientS.MaxWindowSize()
 	sc.clientSMu.Unlock()
