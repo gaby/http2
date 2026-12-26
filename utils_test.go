@@ -658,6 +658,7 @@ func TestConnCancelWithActiveStream(t *testing.T) {
 
 	// Set a non-zero stream ID to bypass ErrStreamNotReady
 	ctx.streamID.Store(5)
+	conn.reqQueued.Store(uint32(5), ctx)
 
 	err := conn.Cancel(ctx)
 	require.NoError(t, err)

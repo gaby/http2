@@ -43,8 +43,9 @@ type ServerConfig struct {
 	MaxConcurrentStreams int
 
 	// EnqueueTimeout is the maximum duration the server will wait when the
-	// internal frame-write queue is full before dropping the frame.
-	// A value of 0 uses the default of 2 seconds.
+	// internal frame-write queue is full, because the client doesn't read, before
+	// closing the connection.
+	// A value of 0 uses the default of 30 seconds.
 	EnqueueTimeout time.Duration
 
 	// HandshakeTimeout is the maximum time to wait for the HTTP/2 connection
@@ -151,7 +152,7 @@ func (s *Server) Shutdown() {
 	s.mu.Unlock()
 
 	for _, sc := range conns {
-		sc.writeGoAway(0, NoError, "server shutting down")
+		sc.writeGoAwayWithTimeout(0, NoError, "server shutting down", shutdownEnqueueTimeout)
 		sc.signalConnClose()
 	}
 }

@@ -132,7 +132,7 @@ http2.ConfigureServer(s, http2.ServerConfig{
     MaxFrameSize:        32768,
     MaxWindowSize:       1 << 24,          // 16 MiB
     HandshakeTimeout:    5 * time.Second,
-    EnqueueTimeout:      2 * time.Second,
+    EnqueueTimeout:      30 * time.Second,
     Debug:               false,
     OnNewConnection: func(c net.Conn) {
         log.Printf("new h2 conn from %s", c.RemoteAddr())

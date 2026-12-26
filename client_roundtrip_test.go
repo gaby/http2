@@ -58,6 +58,12 @@ func TestClientRoundTripTimeoutCancelsStream(t *testing.T) {
 	defer fasthttp.ReleaseRequest(req)
 	defer fasthttp.ReleaseResponse(res)
 
+	go func() {
+		ctx := <-conn.in
+		ctx.streamID.Store(1)
+		conn.reqQueued.Store(uint32(1), ctx)
+	}()
+
 	retry, err := client.RoundTrip(nil, req, res)
 	require.False(t, retry)
 	require.ErrorIs(t, err, ErrRequestCanceled)
@@ -68,6 +74,7 @@ func TestClientRoundTripTimeoutCancelsStream(t *testing.T) {
 		case fr := <-conn.out:
 			resetReceived = true
 			require.Equal(t, FrameResetStream, fr.Type())
+			require.Equal(t, uint32(1), fr.Stream())
 			ReleaseFrameHeader(fr)
 			return true
 		default:

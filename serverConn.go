@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -139,10 +140,14 @@ type serverConn struct {
 }
 
 // defaultEnqueueTimeout bounds how long a sender will wait when the writer
-// channel is full. A generous timeout avoids dropping frames under normal
-// load, while still letting shutdown make progress if the writer loop is
-// wedged.
-const defaultEnqueueTimeout = 2 * time.Second
+// channel is full. The connection is closed after that, so it must be enough for
+// a slow client to take what the writer loop sends at once, which can be over
+// 160 KiB.
+const defaultEnqueueTimeout = 30 * time.Second
+
+// shutdownEnqueueTimeout is the same for the GOAWAY frame that Shutdown sends. It
+// is short, because Shutdown handles one connection after the other.
+const shutdownEnqueueTimeout = 2 * time.Second
 
 // goawayFlushDelay is a brief pause given to the write loop to flush a GOAWAY
 // frame to the peer before the connection is torn down. The value must be large
@@ -244,6 +249,9 @@ func (sc *serverConn) closeWriter() {
 	})
 }
 
+// enqueueFrame queues a frame for writeLoop. If the queue stays full, it closes
+// the connection. It must not go on without the frame: a response would look
+// complete with data missing.
 func (sc *serverConn) enqueueFrame(fr *FrameHeader) {
 	timeout := sc.enqueueTimeout
 	if timeout <= 0 {
@@ -254,6 +262,14 @@ func (sc *serverConn) enqueueFrame(fr *FrameHeader) {
 	}
 
 	ReleaseFrameHeader(fr)
+
+	if !sc.closing.Load() {
+		if sc.debug {
+			sc.logger.Printf("Client is not reading. Closing\n")
+		}
+		sc.signalConnClose()
+		sc.closeCloser()
+	}
 }
 
 func (sc *serverConn) enqueueFrameInternal(fr *FrameHeader, d time.Duration) bool {
@@ -813,6 +829,17 @@ func (sc *serverConn) handleStreams() {
 		}
 	}
 
+	// closeFinished closes the streams whose response was completed by readLoop,
+	// when the client granted credit for the connection.
+	closeFinished := func() {
+		for _, strm := range slices.Backward(strms) {
+			if strm.State() == StreamStateHalfClosed && sc.responseComplete(strm) {
+				strm.SetState(StreamStateClosed)
+				closeStream(strm)
+			}
+		}
+	}
+
 loop:
 	for {
 		select {
@@ -820,6 +847,8 @@ loop:
 			break loop
 		case <-sc.maxRequestTimer.C:
 			reqTimerArmed = false
+
+			closeFinished()
 
 			deleteUntil := 0
 			for _, strm := range strms {
@@ -917,13 +946,17 @@ loop:
 				}
 
 				if _, ok := closedStrms[fr.Stream()]; ok {
-					if fr.Type() != FramePriority {
+					// The client may not know yet that the stream is closed when it
+					// sends a WINDOW_UPDATE (RFC 7540, section 5.1).
+					if fr.Type() != FramePriority && fr.Type() != FrameWindowUpdate {
 						sc.writeGoAway(fr.Stream(), StreamClosedError, "frame on closed stream")
 					}
 
 					ReleaseFrameHeader(fr)
 					continue
 				}
+
+				closeFinished()
 
 				// if the client has more open streams than the maximum allowed OR
 				//   the connection is closing, then refuse the stream
@@ -2045,6 +2078,10 @@ func (sc *serverConn) sendPingAndSchedule() {
 	sc.pingTimerMu.Unlock()
 }
 
+// writeLoop sends the queued frames in order.
+//
+// It must not take streamsMu. queueData holds it while it waits for space in the
+// queue, and only writeLoop can make some.
 func (sc *serverConn) writeLoop() {
 	defer sc.stopPingTimer()
 
@@ -2059,26 +2096,6 @@ func (sc *serverConn) writeLoop() {
 	buffered := 0
 
 	for fr := range sc.writer {
-		if fr.Type() == FrameData {
-			if strm := sc.getActiveStream(fr.Stream()); strm != nil {
-				if data, ok := fr.Body().(*Data); ok {
-					frameLen := fr.Len()
-					if frameLen == 0 {
-						frameLen = len(data.Data())
-					}
-
-					if atomic.LoadInt64(&strm.sendWindow) < 0 {
-						atomic.AddInt64(&strm.sendWindow, int64(frameLen))
-						atomic.AddInt64(&sc.clientWindow, int64(frameLen))
-
-						sc.queueData(strm, append([]byte(nil), data.Data()...), data.EndStream())
-						ReleaseFrameHeader(fr)
-						continue
-					}
-				}
-			}
-		}
-
 		_, err := fr.WriteTo(sc.bw)
 		if err == nil && (len(sc.writer) == 0 || buffered > 10) {
 			err = sc.bw.Flush()
@@ -2311,8 +2328,8 @@ func (sc *serverConn) appendPendingData(strm *Stream, data []byte, endStream boo
 	// flow-control window (handleSettings for SETTINGS_INITIAL_WINDOW_SIZE,
 	// and WINDOW_UPDATE handling for both stream and connection levels) already
 	// call flushPendingData after adjusting the window. If the handler queues
-	// data after the window was already opened, queueData sees the updated
-	// window and sends directly.
+	// data after the pending data is flushed, queueData sees the updated window
+	// and sends directly.
 }
 
 func (sc *serverConn) markResponseEnded(strm *Stream) {
@@ -2327,13 +2344,73 @@ func (sc *serverConn) responseComplete(strm *Stream) bool {
 	return strm.responseEnded && len(strm.pendingData) == 0 && !strm.pendingDataEndStream
 }
 
+// queueData sends data on the stream as far as the flow-control windows allow.
+// The rest waits for flushPendingData, as does everything queued after it.
 func (sc *serverConn) queueData(strm *Stream, data []byte, endStream bool) {
-	if len(data) == 0 {
-		if endStream {
-			sc.markResponseEnded(strm)
-			sc.queueDataFrame(strm, nil, true)
-		}
+	if len(data) == 0 && !endStream {
 		return
+	}
+
+	for {
+		// Hold streamsMu to ensure atomic operation with handleSettings window
+		// adjustments, and to keep the data of the stream in order.
+		sc.streamsMu.Lock()
+
+		n, ok := 0, false
+		if !strm.hasPendingData() {
+			n, ok = sc.takeWindow(strm, len(data))
+		}
+		if !ok {
+			sc.appendPendingData(strm, data, endStream)
+			sc.streamsMu.Unlock()
+			return
+		}
+
+		last := n == len(data)
+		if last && endStream {
+			sc.markResponseEnded(strm)
+		}
+		sc.queueDataFrame(strm, data[:n], last && endStream)
+		sc.streamsMu.Unlock()
+
+		if last {
+			return
+		}
+		data = data[n:]
+	}
+}
+
+// flushPendingData sends the data that was waiting for flow-control credit.
+func (sc *serverConn) flushPendingData(strm *Stream) {
+	for {
+		sc.streamsMu.Lock()
+
+		if !strm.hasPendingData() {
+			sc.streamsMu.Unlock()
+			return
+		}
+		n, ok := sc.takeWindow(strm, len(strm.pendingData))
+		if !ok {
+			sc.streamsMu.Unlock()
+			return
+		}
+
+		// Update the stream first. Once the client gets the last frame, it may
+		// open another stream in place of this one.
+		data, endStream := strm.takePendingData(n)
+		sc.queueDataFrame(strm, data, endStream)
+		sc.streamsMu.Unlock()
+	}
+}
+
+// takeWindow uses flow-control credit to send up to size bytes in one frame, and
+// returns how many. It returns false if there is no credit. An empty frame, which
+// ends the stream, needs none.
+//
+// The caller must hold streamsMu.
+func (sc *serverConn) takeWindow(strm *Stream, size int) (n int, ok bool) {
+	if size == 0 {
+		return 0, true
 	}
 
 	maxFrame := int(sc.clientMaxFrameSize.Load())
@@ -2344,57 +2421,15 @@ func (sc *serverConn) queueData(strm *Stream, data []byte, endStream bool) {
 	// Note: initialClientWindow and clientWindow are properly initialized in Serve()
 	// and updated via handleSettings. Window value of 0 is valid (means flow control
 	// is blocking all data), so we should not override it.
-
-	for len(data) > 0 {
-		// Hold streamsMu to ensure atomic operation with handleSettings window adjustments
-		sc.streamsMu.Lock()
-
-		streamWin := atomic.LoadInt64(&strm.sendWindow)
-		connWin := atomic.LoadInt64(&sc.clientWindow)
-
-		if streamWin <= 0 || connWin <= 0 {
-			sc.appendPendingData(strm, data, endStream)
-			sc.streamsMu.Unlock()
-			return
-		}
-
-		toSend := min(len(data), maxFrame, int(streamWin), int(connWin))
-		if toSend <= 0 {
-			sc.streamsMu.Unlock()
-			sc.appendPendingData(strm, data, endStream)
-			return
-		}
-
-		atomic.AddInt64(&strm.sendWindow, -int64(toSend))
-		atomic.AddInt64(&sc.clientWindow, -int64(toSend))
-
-		chunk := data[:toSend]
-		data = data[toSend:]
-		isLastChunk := endStream && len(data) == 0
-		if isLastChunk {
-			sc.markResponseEnded(strm)
-		}
-		sc.queueDataFrame(strm, chunk, isLastChunk)
-
-		sc.streamsMu.Unlock()
-	}
-}
-
-func (sc *serverConn) flushPendingData(strm *Stream) {
-	strm.pendingMu.Lock()
-	hasPending := len(strm.pendingData) > 0 || strm.pendingDataEndStream
-	// Swap the slice out instead of copying to avoid an allocation.
-	data := strm.pendingData
-	strm.pendingData = nil
-	endStream := strm.pendingDataEndStream
-	strm.pendingDataEndStream = false
-	strm.pendingMu.Unlock()
-
-	if !hasPending {
-		return
+	n = min(size, maxFrame, int(atomic.LoadInt64(&strm.sendWindow)), int(atomic.LoadInt64(&sc.clientWindow)))
+	if n <= 0 {
+		return 0, false
 	}
 
-	sc.queueData(strm, data, endStream)
+	atomic.AddInt64(&strm.sendWindow, -int64(n))
+	atomic.AddInt64(&sc.clientWindow, -int64(n))
+
+	return n, true
 }
 
 func (sc *serverConn) consumeConnectionWindow(n int) error {

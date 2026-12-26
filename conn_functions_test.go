@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -431,7 +432,7 @@ func TestConnReadHeaderAndStream(t *testing.T) {
 	data.Serialize(fr)
 	fr.length = len(fr.payload)
 
-	require.NoError(t, conn.readStream(fr, res))
+	require.NoError(t, conn.readStream(fr, &Ctx{Response: res}))
 	require.Equal(t, "1234567890abcde", string(res.Body()))
 
 	first := <-conn.out
@@ -466,7 +467,7 @@ func TestConnReadStreamSendsWindowUpdateForPaddingOnlyData(t *testing.T) {
 		ReleaseFrameHeader(fr)
 	})
 
-	require.NoError(t, conn.readStream(fr, res))
+	require.NoError(t, conn.readStream(fr, &Ctx{Response: res}))
 	require.Empty(t, res.Body())
 	require.Equal(t, int32(6), conn.currentWindow)
 	// serverWindow is the client's *send* credit and must not change when receiving DATA.
@@ -504,7 +505,7 @@ func TestConnReadStreamUpdatesConnectionWindowWithPaddingOnlyData(t *testing.T) 
 		ReleaseFrameHeader(fr)
 	})
 
-	require.NoError(t, conn.readStream(fr, res))
+	require.NoError(t, conn.readStream(fr, &Ctx{Response: res}))
 	require.Empty(t, res.Body())
 	require.Equal(t, int32(10), conn.currentWindow)
 	// serverWindow is the client's *send* credit and must not change when receiving DATA.
@@ -613,26 +614,28 @@ func TestConnWriteDataRespectsFlowControl(t *testing.T) {
 }
 
 func TestConnWriteDataTimesOutWhenWindowStalled(t *testing.T) {
-	conn := &Conn{
-		bw: bufio.NewWriter(io.Discard),
-	}
-	atomic.StoreInt32(&conn.serverWindow, 0)
+	synctest.Test(t, func(t *testing.T) {
+		conn := &Conn{
+			bw: bufio.NewWriter(io.Discard),
+		}
+		atomic.StoreInt32(&conn.serverWindow, 0)
 
-	ctx := &Ctx{
-		Err: make(chan error, 1),
-	}
-	ctx.sendWindow.Store(0)
+		ctx := &Ctx{
+			Err: make(chan error, 1),
+		}
+		ctx.sendWindow.Store(0)
 
-	fh := AcquireFrameHeader()
-	defer ReleaseFrameHeader(fh)
-	fh.SetStream(1)
+		fh := AcquireFrameHeader()
+		defer ReleaseFrameHeader(fh)
+		fh.SetStream(1)
 
-	start := time.Now()
-	err := conn.writeData(fh, ctx, []byte("abc"))
-	elapsed := time.Since(start)
+		start := time.Now()
+		err := conn.writeData(fh, ctx, []byte("abc"))
+		elapsed := time.Since(start)
 
-	require.ErrorIs(t, err, FlowControlError)
-	require.GreaterOrEqual(t, elapsed, windowWaitTimeout)
+		require.ErrorIs(t, err, FlowControlError)
+		require.GreaterOrEqual(t, elapsed, windowWaitTimeout)
+	})
 }
 
 func TestConnWriteDataUnblocksOnClose(t *testing.T) {
@@ -686,6 +689,7 @@ func TestConnFinishResolves(t *testing.T) {
 	conn := &Conn{}
 	conn.openStreams.Store(2)
 	ctx := &Ctx{Err: make(chan error, 1)}
+	conn.reqQueued.Store(uint32(1), ctx)
 
 	conn.finish(ctx, 1, io.EOF)
 
