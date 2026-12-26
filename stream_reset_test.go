@@ -113,11 +113,7 @@ func (p *framePeer) reset(stream uint32, code ErrorCode) {
 func (p *framePeer) respond(stream uint32) {
 	p.t.Helper()
 
-	h := AcquireFrame(FrameHeaders).(*Headers)
-	h.SetEndHeaders(true)
-	h.SetEndStream(true)
-	h.AppendRawHeaders([]byte{0x88}) // :status: 200
-	p.write(stream, h)
+	p.write(stream, headerBlock(true, 0x88)) // :status: 200
 }
 
 // next returns the next frame that is not about connection setup or flow

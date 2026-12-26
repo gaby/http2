@@ -122,7 +122,7 @@ func TestClientRoundTripTimeoutStopsUpload(t *testing.T) {
 		require.ErrorIs(t, waitDo(t, done), ErrRequestCanceled)
 		require.Equal(t, FrameResetStream, server.next(1).Type())
 		requireUploadStopped(t, c, server)
-		require.False(t, c.Closed())
+		requireConnUsable(t, c, server)
 	})
 }
 

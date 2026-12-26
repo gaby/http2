@@ -432,7 +432,7 @@ func TestConnReadHeaderAndStream(t *testing.T) {
 	data.Serialize(fr)
 	fr.length = len(fr.payload)
 
-	require.NoError(t, conn.readStream(fr, res))
+	require.NoError(t, conn.readStream(fr, &Ctx{Response: res}))
 	require.Equal(t, "1234567890abcde", string(res.Body()))
 
 	first := <-conn.out
@@ -467,7 +467,7 @@ func TestConnReadStreamSendsWindowUpdateForPaddingOnlyData(t *testing.T) {
 		ReleaseFrameHeader(fr)
 	})
 
-	require.NoError(t, conn.readStream(fr, res))
+	require.NoError(t, conn.readStream(fr, &Ctx{Response: res}))
 	require.Empty(t, res.Body())
 	require.Equal(t, int32(6), conn.currentWindow)
 	// serverWindow is the client's *send* credit and must not change when receiving DATA.
@@ -505,7 +505,7 @@ func TestConnReadStreamUpdatesConnectionWindowWithPaddingOnlyData(t *testing.T) 
 		ReleaseFrameHeader(fr)
 	})
 
-	require.NoError(t, conn.readStream(fr, res))
+	require.NoError(t, conn.readStream(fr, &Ctx{Response: res}))
 	require.Empty(t, res.Body())
 	require.Equal(t, int32(10), conn.currentWindow)
 	// serverWindow is the client's *send* credit and must not change when receiving DATA.
@@ -689,6 +689,7 @@ func TestConnFinishResolves(t *testing.T) {
 	conn := &Conn{}
 	conn.openStreams.Store(2)
 	ctx := &Ctx{Err: make(chan error, 1)}
+	conn.reqQueued.Store(uint32(1), ctx)
 
 	conn.finish(ctx, 1, io.EOF)
 

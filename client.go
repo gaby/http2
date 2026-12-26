@@ -105,8 +105,8 @@ type Ctx struct {
 	onResolve   func(error)
 	resolveOnce sync.Once
 
-	// Once resolved, the request belongs to the caller again: it must not be read
-	// without holding resolveMu and checking resolved.
+	// Once resolved, the request and the response belong to the caller again: they
+	// must not be used without holding resolveMu and checking resolved.
 	resolveMu  sync.Mutex
 	resolved   bool
 	resolveErr error
@@ -140,6 +140,30 @@ func (ctx *Ctx) result() (resolved bool, err error) {
 	defer ctx.resolveMu.Unlock()
 
 	return ctx.resolved, ctx.resolveErr
+}
+
+// hasBodyStream returns whether the request still has a body stream to read.
+func (ctx *Ctx) hasBodyStream() bool {
+	ctx.resolveMu.Lock()
+	defer ctx.resolveMu.Unlock()
+
+	return !ctx.resolved && ctx.Request.IsBodyStream()
+}
+
+// updateResponse calls fn with the response, or with one that is thrown away if
+// the caller has the response back. A nil ctx has no response anymore.
+func (ctx *Ctx) updateResponse(fn func(*fasthttp.Response)) {
+	if ctx != nil {
+		ctx.resolveMu.Lock()
+		defer ctx.resolveMu.Unlock()
+
+		if !ctx.resolved {
+			fn(ctx.Response)
+			return
+		}
+	}
+
+	fn(&fasthttp.Response{})
 }
 
 type Client struct {
@@ -268,7 +292,6 @@ func (cl *Client) RoundTrip(_ *fasthttp.HostClient, req *fasthttp.Request, res *
 
 	if cl.opts.MaxResponseTime > 0 {
 		cancelTimer.Store(time.AfterFunc(cl.opts.MaxResponseTime, func() {
-			ctx.resolve(ErrRequestCanceled)
 			c.cancel(ctx)
 		}))
 	}
