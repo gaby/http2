@@ -1210,8 +1210,7 @@ func (sc *serverConn) writeError(strm *Stream, err error) {
 }
 
 func isConnectionError(err error) bool {
-	var h2Err Error
-	if errors.As(err, &h2Err) {
+	if h2Err, ok := errors.AsType[Error](err); ok {
 		return h2Err.frameType == FrameGoAway
 	}
 
