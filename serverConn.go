@@ -1570,8 +1570,9 @@ func (sc *serverConn) handleHeaderFrame(strm *Stream, fr *FrameHeader) error {
 			return NewGoAwayError(CompressionError, "END_HEADERS received on an incomplete stream")
 		}
 
-		// Reset list-size counter for the next header block.
+		// Reset the counters for the next header block, which are the trailers.
 		strm.headerListSize = 0
+		strm.headerBlockNum = 0
 
 		if strm.headerErr != nil {
 			return strm.headerErr
