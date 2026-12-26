@@ -2,6 +2,7 @@ package http2
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/valyala/fasthttp"
@@ -58,10 +59,22 @@ type Stream struct {
 	// It is reset at the start of every new complete header block.
 	headerListSize uint32
 
+	// flushed is closed when no data is pending anymore, see whenFlushed.
+	flushed chan struct{}
+
+	// canceled is set when the stream is closed before its response is complete.
+	canceled atomic.Bool
+
 	pendingDataEndStream bool
 	responseStarted      bool
-	responseEnded        bool
-	state                StreamState
+
+	// handling is true until the handler returned and its response is sent, or
+	// waits to be sent. The ctx belongs to the handler as long. Only handleStreams
+	// uses it.
+	handling bool
+
+	responseEnded bool
+	state         StreamState
 
 	// isTrailer is true once we have already finished the initial request
 	// headers and are now processing a trailing HEADERS frame.
@@ -100,7 +113,10 @@ func NewStream(id uint32, recvWin, sendWin int32) *Stream {
 	strm.sendWindow = int64(sendWin)
 	strm.pendingData = strm.pendingData[:0]
 	strm.pendingDataEndStream = false
+	strm.flushed = nil
+	strm.canceled.Store(false)
 	strm.responseStarted = false
+	strm.handling = false
 	strm.responseEnded = false
 	strm.state = StreamStateIdle
 	strm.headersFinished = false
@@ -228,6 +244,49 @@ func (s *Stream) takePendingData(n int) (data []byte, endStream bool) {
 	if endStream {
 		s.responseEnded = true
 	}
+	s.wakeWaiting()
 
 	return data, endStream
+}
+
+// dropResponse drops the rest of the response. It returns false if the response is
+// complete already.
+func (s *Stream) dropResponse() bool {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+
+	if s.responseEnded {
+		return false
+	}
+
+	s.pendingData = nil
+	s.pendingDataEndStream = false
+	s.responseEnded = true
+	s.wakeWaiting()
+
+	return true
+}
+
+// whenFlushed returns a channel that is closed when no data is pending anymore, or
+// nil if that is the case already.
+func (s *Stream) whenFlushed() <-chan struct{} {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+
+	if len(s.pendingData) == 0 && !s.pendingDataEndStream {
+		return nil
+	}
+	if s.flushed == nil {
+		s.flushed = make(chan struct{})
+	}
+
+	return s.flushed
+}
+
+// wakeWaiting closes the channel of whenFlushed. The caller must hold pendingMu.
+func (s *Stream) wakeWaiting() {
+	if s.flushed != nil {
+		close(s.flushed)
+		s.flushed = nil
+	}
 }
