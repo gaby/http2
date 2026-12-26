@@ -41,7 +41,7 @@ test:
 ## modernize: 🛠 Run gopls modernize
 .PHONY: modernize
 modernize:
-	GOTOOLCHAIN=$(GOVERSION) go run golang.org/x/tools/gopls/internal/analysis/modernize/cmd/modernize@latest -fix -test=false ./...
+	GOTOOLCHAIN=$(GOVERSION) go run golang.org/x/tools/go/analysis/passes/modernize/cmd/modernize@latest -fix -test=false ./...
 
 ## longtest: 🚦 Execute all tests 10x
 .PHONY: longtest
